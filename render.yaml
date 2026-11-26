@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: gobblet-gobblers-pwa
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn server.main:app --host 0.0.0.0 --port $PORT --ws wsproto
+    envVars:
+      - key: GOBBLET_DB_PATH
+        value: /tmp/gobblet.db
+    healthCheckPath: /api/health

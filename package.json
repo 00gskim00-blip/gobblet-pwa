@@ -1,0 +1,9 @@
+{
+  "name": "gobblet-gobblers-pwa",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:frontend": "node --test tests/test_frontend_engine.mjs"
+  }
+}
