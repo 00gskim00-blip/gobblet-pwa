@@ -80,6 +80,7 @@ function showView(name) {
   Object.entries(views).forEach(([k, el]) => {
     el.classList.toggle('active', k === name);
   });
+  document.body.dataset.view = name;
   $('btn-back-home').classList.toggle('hidden', name === 'menu');
   window.scrollTo(0, 0);
 }
@@ -1767,6 +1768,7 @@ function bindEvents() {
 // ---------- 초기화 ----------
 
 async function init() {
+  document.body.dataset.view = 'menu';
   try {
     appState.muted = localStorage.getItem(STORAGE_KEYS.muted) === '1';
   } catch {

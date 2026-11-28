@@ -30,6 +30,7 @@ body {
   color: var(--text);
   min-height: 100dvh;
   line-height: 1.5;
+  overflow-x: hidden;
 }
 
 .hidden {
@@ -1346,7 +1347,7 @@ input[type="text"]:focus {
   }
 
   .brand-text h1 {
-    font-size: 0.86rem;
+    font-size: 0.84rem;
     line-height: 1.15;
     white-space: nowrap;
   }
@@ -1433,6 +1434,13 @@ input[type="text"]:focus {
 
   .hero-card h2 {
     font-size: 1.12rem;
+  }
+}
+
+/* 초소형 화면: 게임 중에는 상단 네트워크 배지를 숨겨 상단바를 한 줄로 유지 */
+@media (max-width: 480px) {
+  body[data-view="game"] #network-badge {
+    display: none;
   }
 }
 
