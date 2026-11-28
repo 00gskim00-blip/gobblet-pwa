@@ -159,6 +159,65 @@ function orderMoves(state, moves) {
 }
 
 /**
+ * 이 수를 두면 상대가 다음 수에 즉시 이길 수 있는지(자멸 수) 판정한다.
+ * 무작위 변주 후보에서 반드시 제외하기 위해 사용한다.
+ */
+function givesOpponentImmediateWin(state, aiPlayer, move) {
+  let next;
+  try {
+    next = applyMove(state, aiPlayer, move);
+  } catch {
+    return true;
+  }
+  if (next.status === 'finished') {
+    return next.winner === opponent(aiPlayer);
+  }
+  const oppMoves = getLegalMoves(next, opponent(aiPlayer));
+  for (const om of oppMoves) {
+    const after = applyMove(next, opponent(aiPlayer), om);
+    if (after.status === 'finished' && after.winner === opponent(aiPlayer)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function pickRandom(list) {
+  return list[Math.floor(Math.random() * list.length)];
+}
+
+/**
+ * 동률(오차 범위) 후보 중에서 가벼운 무작위 변주를 고른다.
+ * - 즉시 승리/필승 수는 이미 앞에서 반환되므로 여기서는 다루지 않는다.
+ * - 자멸 수(상대 즉시 승리 허용)는 후보에서 제외해 탐색 정확도를 유지한다.
+ */
+function chooseVariedMove(state, aiPlayer, scored, tolerance) {
+  if (!scored.length) return null;
+  const ranked = [...scored].sort((a, b) => b.score - a.score);
+  const best = ranked[0];
+  if (best.score <= -WIN_SCORE) return best.move;
+
+  const withinTolerance = ranked.filter((x) => x.score >= best.score - tolerance);
+
+  // 자멸 수(상대 즉시 승리 허용)는 최선수라도 후보에서 제외한다.
+  let safe = withinTolerance
+    .slice(0, 4)
+    .filter((candidate) => !givesOpponentImmediateWin(state, aiPlayer, candidate.move));
+
+  if (!safe.length) {
+    // 동률 후보가 모두 자멸 수라면 범위를 조금 넓혀 안전한 수를 찾는다.
+    safe = ranked
+      .slice(0, 12)
+      .filter((candidate) => candidate.score > -WIN_SCORE)
+      .filter((candidate) => !givesOpponentImmediateWin(state, aiPlayer, candidate.move))
+      .slice(0, 1);
+  }
+
+  if (!safe.length) return best.move;
+  return pickRandom(safe).move;
+}
+
+/**
  * AI의 최선의 수를 계산하여 반환한다.
  * @param {object} state 현재 게임 상태
  * @param {'easy'|'normal'|'hard'|'nightmare'} difficulty 난이도
@@ -182,7 +241,7 @@ export function chooseAIMove(state, difficulty = 'normal') {
     }
   }
 
-  // 2) 쉬움(easy): 1-ply 평가 기반 + 자멸 수(상대 즉시 승리 허용) 회피, 최상위 후보 중 합리적 선택
+  // 2) 쉬움(easy): 1-ply 평가 기반 + 자멸 수 회피, 최상위 후보 중 무작위 선택
   if (difficulty === 'easy') {
     const scored = ordered.map((m) => {
       const next = applyMove(state, aiPlayer, m);
@@ -193,10 +252,7 @@ export function chooseAIMove(state, difficulty = 'normal') {
       return { move: m, score: val };
     });
     scored.sort((a, b) => b.score - a.score);
-    // 최상위 2개 후보가 큰 차이 없을 때만 가볍게 변화(무작위 남발 방지)
-    const bestScore = scored[0].score;
-    const nearBest = scored.filter((x) => bestScore - x.score <= 6).slice(0, 2);
-    return nearBest[state.moveCount % nearBest.length].move;
+    return chooseVariedMove(state, aiPlayer, scored, 10) || scored[0].move;
   }
 
   // 3) 보통/어려움/악몽: Iterative Deepening + Alpha-Beta + Transposition Table
@@ -204,6 +260,12 @@ export function chooseAIMove(state, difficulty = 'normal') {
   const tt = new Map();
   let bestMove = ordered[0];
   let timedOut = false;
+
+  // 동률 후보 폭(작게 유지해 탐색 정확도 유지). AI의 첫 수는 조금 더 넓게 허용한다.
+  const tolerance =
+    state.moveCount <= 1 ? (difficulty === 'easy' ? 20 : 35) : difficulty === 'nightmare' ? 4 : 7;
+  // AI의 첫 수에서는 알파 창을 좁히지 않아 모든 후보의 정확한 값을 얻는다(개막 변주용).
+  const exactRootValues = state.moveCount <= 1;
 
   function alphabeta(node, depth, alpha, beta, maximizing) {
     if (Date.now() - startTime > cfg.timeBudgetMs) {
@@ -268,35 +330,65 @@ export function chooseAIMove(state, difficulty = 'normal') {
     return value;
   }
 
+  let finalValues = null;
+  let finalBestScore = -INF;
+
   for (let d = 1; d <= cfg.depth; d++) {
     let iterBestMove = bestMove;
     let iterBestScore = -INF;
     let alpha = -INF;
     const beta = INF;
+    const values = [];
 
     // 이전 깊이의 최선 수를 맨 앞에 배치하여 가지치기 극대화
-    const rootMoves = [
-      bestMove,
-      ...ordered.filter((m) => m !== bestMove),
-    ];
+    const rootMoves = [bestMove, ...ordered.filter((m) => m !== bestMove)];
 
     for (const m of rootMoves) {
       const child = applyMove(state, aiPlayer, m);
       const val = alphabeta(child, d - 1, alpha, beta, false);
       if (timedOut) break;
+      values.push({ move: m, score: val });
       if (val > iterBestScore) {
         iterBestScore = val;
         iterBestMove = m;
       }
-      if (val > alpha) alpha = val;
+      // 동률 후보를 구분할 수 있도록 오차 폭만큼만 창을 좁힌다.
+      // (개막에서는 정확한 값을 얻기 위해 창을 좁히지 않는다.)
+      if (!exactRootValues) {
+        alpha = Math.max(alpha, iterBestScore - tolerance);
+      }
     }
 
     if (!timedOut) {
       bestMove = iterBestMove;
+      finalValues = values;
+      finalBestScore = iterBestScore;
       if (iterBestScore >= WIN_SCORE) break; // 필승 수 발견
     } else {
       break;
     }
+  }
+
+  if (finalValues && finalValues.length > 1) {
+    const ranked = [...finalValues].sort((a, b) => b.score - a.score);
+
+    // 개막(첫 수)에는 상위 후보 중 하나를 가볍게 골라 매번 같은 수순이 되지 않게 한다.
+    // 단, 상대 즉시 승리를 허용하는 수는 절대 고르지 않는다.
+    if (exactRootValues && Math.random() < 0.35) {
+      const bestMoveRef = ranked[0].move;
+      const alternatives = ranked
+        .slice(0, 3)
+        .filter(
+          (c) =>
+            c.move !== bestMoveRef &&
+            c.score > -WIN_SCORE &&
+            !givesOpponentImmediateWin(state, aiPlayer, c.move)
+        );
+      if (alternatives.length) return pickRandom(alternatives).move;
+    }
+
+    const varied = chooseVariedMove(state, aiPlayer, finalValues, tolerance);
+    if (varied) return varied;
   }
 
   return bestMove;

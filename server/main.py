@@ -6,9 +6,13 @@ Gobblet Gobblers (고블렛 고블러스) 실시간 WebSocket + REST + PWA 정�
 """
 
 from __future__ import annotations
+import asyncio
+import contextlib
 import os
+import re
 import secrets
 import string
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
@@ -36,6 +40,23 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 PUBLIC_DIR = BASE_DIR / "public"
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
+# 상대가 이 시간(초) 이상 두지 않으면 기권 처리/안내한다.
+IDLE_TIMEOUT_SECONDS = 90
+IDLE_CHECK_INTERVAL_SECONDS = 5
+
+# 닉네임 등 사용자 입력에서 제거할 위험 문자 (HTML/스크립트 주입 차단)
+_NAME_FORBIDDEN = re.compile(r"[\x00-\x1f\x7f<>\"'`&\\]")
+
+
+def sanitize_name(raw: Optional[str], default: str, max_length: int = 20) -> str:
+    """닉네임을 안전하게 정리한다. (XSS·제어문자 제거, 길이 제한, 빈 값 대체)"""
+    value = (raw or "").strip()
+    value = _NAME_FORBIDDEN.sub("", value)
+    value = re.sub(r"\s+", " ", value).strip()
+    if not value:
+        return default
+    return value[:max_length]
+
 
 def generate_code(length: int = 6) -> str:
     return "".join(secrets.choice(CODE_ALPHABET) for _ in range(length))
@@ -50,21 +71,21 @@ def generate_token() -> str:
 
 
 class CreateRoomRequest(BaseModel):
-    name: str = Field(default="파란색 플레이어", min_length=1, max_length=20)
+    name: str = Field(default="파란색 플레이어", min_length=1, max_length=60)
 
 
 class JoinRoomRequest(BaseModel):
-    name: str = Field(default="빨간색 플레이어", min_length=1, max_length=20)
+    name: str = Field(default="빨간색 플레이어", min_length=1, max_length=60)
     token: Optional[str] = None
 
 
 class CreateLeagueRequest(BaseModel):
-    name: str = Field(default="방장", min_length=1, max_length=20)
+    name: str = Field(default="방장", min_length=1, max_length=60)
     maxPlayers: int = Field(default=4, ge=2, le=4)
 
 
 class JoinLeagueRequest(BaseModel):
-    name: str = Field(default="참가자", min_length=1, max_length=20)
+    name: str = Field(default="참가자", min_length=1, max_length=60)
     token: Optional[str] = None
 
 
@@ -78,6 +99,15 @@ class ConnectionManager:
     def __init__(self) -> None:
         self.room_sockets: Dict[str, Dict[str, WebSocket]] = {}  # code -> {color: ws}
         self.league_sockets: Dict[str, Dict[str, WebSocket]] = {}  # code -> {player_id: ws}
+        self.idle_notice_at: Dict[str, float] = {}  # code -> 마지막 무응답 안내 시각
+        self.background_tasks: Set[asyncio.Task] = set()
+
+    def spawn(self, coro) -> asyncio.Task:
+        """연결별 백그라운드 감시 작업을 등록한다."""
+        task = asyncio.ensure_future(coro)
+        self.background_tasks.add(task)
+        task.add_done_callback(self.background_tasks.discard)
+        return task
 
     async def connect_room(self, code: str, color: str, ws: WebSocket) -> None:
         await ws.accept()
@@ -125,7 +155,7 @@ def serialize_room_public(room: Dict[str, Any]) -> Dict[str, Any]:
         players[color] = {
             "color": p["color"],
             "playerId": p["playerId"],
-            "name": p["name"],
+            "name": sanitize_name(p["name"], "플레이어"),
             "connected": p["connected"],
         }
     return {
@@ -135,6 +165,8 @@ def serialize_room_public(room: Dict[str, Any]) -> Dict[str, Any]:
         "game": to_public_view(room["state"]),
         "rematchVotes": room["rematchVotes"],
         "drawOfferBy": room["drawOfferBy"],
+        "updatedAt": room.get("updatedAt"),
+        "idleTimeoutSeconds": IDLE_TIMEOUT_SECONDS,
     }
 
 
@@ -143,13 +175,13 @@ def serialize_league_public(league: Dict[str, Any]) -> Dict[str, Any]:
     public_players = [
         {
             "id": p["id"],
-            "name": p["name"],
+            "name": sanitize_name(p["name"], "플레이어"),
             "seatOrder": p["seatOrder"],
             "connected": p["connected"],
         }
         for p in league["players"]
     ]
-    player_names = {p["id"]: p["name"] for p in league["players"]}
+    player_names = {p["id"]: p["name"] for p in public_players}
 
     public_matches = []
     for m in league["matches"]:
@@ -168,6 +200,7 @@ def serialize_league_public(league: Dict[str, Any]) -> Dict[str, Any]:
                 "redScore": m["red_score"],
                 "drawOfferBy": m["drawOfferBy"],
                 "game": to_public_view(m["state"]),
+                "updatedAt": m.get("updatedAt"),
             }
         )
 
@@ -215,7 +248,7 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
 
     @app.post("/api/rooms")
     def create_room(req: CreateRoomRequest) -> Dict[str, Any]:
-        name = req.name.strip() or "파란색 플레이어"
+        name = sanitize_name(req.name, "파란색 플레이어")
         code = generate_code()
         while db.get_room(code) is not None:
             code = generate_code()
@@ -254,7 +287,7 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
         if "red" in room["players"]:
             raise HTTPException(status_code=409, detail="이미 정원이 가득 찬 방입니다.")
 
-        name = req.name.strip() or "빨간색 플레이어"
+        name = sanitize_name(req.name, "빨간색 플레이어")
         player_id = generate_id("p")
         token = generate_token()
         ok = db.add_room_guest(code, player_id, token, name)
@@ -280,6 +313,86 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
 
     # ================= 온라인 친구 대전 WebSocket =================
 
+    # ================= 상대 무응답(기권) 처리 =================
+
+    async def _forfeit_room_by_timeout(
+        code: str,
+        state: Dict[str, Any],
+        winner_color: str,
+        message: str,
+    ) -> None:
+        """상대 무응답을 기권으로 처리하고 양쪽에 알린다."""
+        st = dict(state)
+        st["status"] = "finished"
+        st["winner"] = winner_color
+        st["winReason"] = "timeout"
+        st["scores"] = compute_match_scores(st.get("board", []), winner_color)
+        db.update_room_state(code, st, status="finished", rematch_votes=[], clear_draw_offer=True)
+        updated = db.get_room(code)
+        if updated:
+            with contextlib.suppress(Exception):
+                await manager.broadcast_room(
+                    code,
+                    {
+                        "type": "room_state",
+                        "room": serialize_room_public(updated),
+                        "notice": message,
+                    },
+                )
+
+    async def _enforce_room_idle(code: str) -> None:
+        """90초 이상 수를 두지 않은 쪽을 안내하거나 기권 처리한다."""
+        room = db.get_room(code)
+        if not room or room["status"] != "playing" or "red" not in room["players"]:
+            return
+        state = room["state"]
+        if state.get("status") != "playing":
+            return
+        idle = time.time() - float(room.get("updatedAt") or 0)
+        if idle < IDLE_TIMEOUT_SECONDS:
+            return
+        turn_color = state.get("turn")
+        turn_player = room["players"].get(turn_color)
+        if not turn_player:
+            return
+
+        # 연결이 아예 끊긴 채 90초가 지나면 자동 기권 처리
+        if not turn_player["connected"]:
+            await _forfeit_room_by_timeout(
+                code,
+                state,
+                opponent(turn_color),
+                f"{turn_player['name']}님의 연결이 {IDLE_TIMEOUT_SECONDS}초 이상 끊겨 기권 처리되었습니다.",
+            )
+            return
+
+        # 연결은 되어 있지만 응답이 없으면 상대에게 한 번만 안내한다.
+        last_notice = manager.idle_notice_at.get(code, 0)
+        if time.time() - last_notice < IDLE_TIMEOUT_SECONDS:
+            return
+        manager.idle_notice_at[code] = time.time()
+        with contextlib.suppress(Exception):
+            await manager.broadcast_room(
+                code,
+                {
+                    "type": "idle_notice",
+                    "room": serialize_room_public(room),
+                    "notice": (
+                        f"{turn_player['name']}님이 {IDLE_TIMEOUT_SECONDS}초째 수를 두지 않고 있습니다. "
+                        "기다리거나 '기권 처리'를 눌러 주세요."
+                    ),
+                },
+            )
+
+    async def _room_idle_monitor(code: str) -> None:
+        try:
+            while True:
+                await asyncio.sleep(IDLE_CHECK_INTERVAL_SECONDS)
+                with contextlib.suppress(Exception):
+                    await _enforce_room_idle(code)
+        except asyncio.CancelledError:
+            return
+
     @app.websocket("/ws/room/{code}")
     async def room_websocket(ws: WebSocket, code: str, token: str = Query(...)) -> None:
         code = code.strip().upper()
@@ -302,6 +415,32 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
             },
         )
 
+        monitor_task = manager.spawn(_room_idle_monitor(code))
+        disconnected = False
+
+        async def cleanup_room_connection() -> None:
+            """예외·정상 종료 모두에서 접속 상태와 상대 알림을 정리한다."""
+            nonlocal disconnected
+            if disconnected:
+                return
+            disconnected = True
+            manager.disconnect_room(code, color, ws)
+            db.set_room_player_connected(code, color, False)
+            updated = db.get_room(code)
+            if not updated:
+                return
+            with contextlib.suppress(Exception):
+                await manager.broadcast_room(
+                    code,
+                    {
+                        "type": "player_disconnected",
+                        "color": color,
+                        "name": player["name"],
+                        "room": serialize_room_public(updated),
+                        "notice": f"{player['name']}님의 연결이 끊어졌습니다. 재접속을 기다리는 중...",
+                    },
+                )
+
         try:
             while True:
                 data = await ws.receive_json()
@@ -314,6 +453,35 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
                 room = db.get_room(code)
                 if not room:
                     await ws.send_json({"type": "error", "message": "방을 찾을 수 없습니다."})
+                    continue
+
+                if msg_type == "claim_timeout":
+                    # 상대가 오래 응답하지 않을 때 남은 플레이어가 기권 처리 요청
+                    if room["state"]["status"] != "playing" or "red" not in room["players"]:
+                        continue
+                    idle = time.time() - float(room.get("updatedAt") or 0)
+                    if idle < IDLE_TIMEOUT_SECONDS:
+                        remain = int(IDLE_TIMEOUT_SECONDS - idle) + 1
+                        await ws.send_json(
+                            {
+                                "type": "error",
+                                "message": f"아직 기권 처리할 수 없습니다. {remain}초 더 기다려 주세요.",
+                            }
+                        )
+                        continue
+                    turn_color = room["state"].get("turn")
+                    if turn_color == color:
+                        await ws.send_json(
+                            {"type": "error", "message": "내 차례에는 기권 처리를 할 수 없습니다."}
+                        )
+                        continue
+                    opponent_name = room["players"].get(turn_color, {}).get("name", "상대")
+                    await _forfeit_room_by_timeout(
+                        code,
+                        room["state"],
+                        color,
+                        f"{player['name']}님의 요청으로 {opponent_name}님이 기권 처리되었습니다.",
+                    )
                     continue
 
                 if msg_type == "move":
@@ -425,26 +593,21 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
                         )
 
         except WebSocketDisconnect:
-            manager.disconnect_room(code, color, ws)
-            db.set_room_player_connected(code, color, False)
-            updated = db.get_room(code)
-            if updated:
-                await manager.broadcast_room(
-                    code,
-                    {
-                        "type": "player_disconnected",
-                        "color": color,
-                        "name": player["name"],
-                        "room": serialize_room_public(updated),
-                        "notice": f"{player['name']}님의 연결이 끊어졌습니다. 재접속을 기다리는 중...",
-                    },
-                )
+            await cleanup_room_connection()
+        except Exception:
+            # JSON이 아닌 메시지 등 비정상 입력에서도 접속 상태를 반드시 정리한다.
+            await cleanup_room_connection()
+        finally:
+            monitor_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await monitor_task
+            manager.idle_notice_at.pop(code, None)
 
     # ================= 온라인 리그전 REST =================
 
     @app.post("/api/leagues")
     def create_league(req: CreateLeagueRequest) -> Dict[str, Any]:
-        name = req.name.strip() or "방장"
+        name = sanitize_name(req.name, "방장")
         code = generate_code()
         while db.get_league(code) is not None:
             code = generate_code()
@@ -476,7 +639,7 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
                     "league": serialize_league_public(league),
                 }
 
-        name = req.name.strip() or f"참가자{len(league['players']) + 1}"
+        name = sanitize_name(req.name, f"참가자{len(league['players']) + 1}")
         player_id = generate_id("lp")
         token = generate_token()
         ok, err = db.add_league_player(code, player_id, token, name)
@@ -578,6 +741,56 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
 
         return None
 
+    async def _enforce_league_idle(code: str) -> None:
+        """리그 경기에서 상대(차례인 쪽)가 90초 이상 끊겨 있으면 기권 처리한다."""
+        league = db.get_league(code)
+        if not league or league["status"] not in ("playing", "playoff"):
+            return
+        connected = {p["id"]: p["connected"] for p in league["players"]}
+        notice: Optional[str] = None
+        for m in league["matches"]:
+            if m["status"] != "playing" or m["result_recorded"]:
+                continue
+            state = m["state"]
+            if state.get("status") != "playing":
+                continue
+            turn_color = state.get("turn")
+            turn_id = m["blue_player_id"] if turn_color == "blue" else m["red_player_id"]
+            if connected.get(turn_id, True):
+                continue
+            idle = time.time() - float(m.get("updatedAt") or 0)
+            if idle < IDLE_TIMEOUT_SECONDS:
+                continue
+            winner = "red" if turn_color == "blue" else "blue"
+            st = dict(state)
+            st["status"] = "finished"
+            st["winner"] = winner
+            st["winReason"] = "timeout"
+            st["scores"] = compute_match_scores(st.get("board", []), winner)
+            result = await _finalize_league_match_and_check_playoff(code, m["id"], st)
+            notice = result or f"경기 #{m['id']}가 상대 무응답으로 종료되었습니다."
+
+        if notice:
+            updated = db.get_league(code)
+            with contextlib.suppress(Exception):
+                await manager.broadcast_league(
+                    code,
+                    {
+                        "type": "league_state",
+                        "league": serialize_league_public(updated),
+                        "notice": notice,
+                    },
+                )
+
+    async def _league_idle_monitor(code: str) -> None:
+        try:
+            while True:
+                await asyncio.sleep(IDLE_CHECK_INTERVAL_SECONDS)
+                with contextlib.suppress(Exception):
+                    await _enforce_league_idle(code)
+        except asyncio.CancelledError:
+            return
+
     # ================= 온라인 리그전 WebSocket =================
 
     @app.websocket("/ws/league/{code}")
@@ -601,6 +814,32 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
                 "notice": f"{player['name']}님이 리그에 접속했습니다.",
             },
         )
+
+        monitor_task = manager.spawn(_league_idle_monitor(code))
+        disconnected = False
+
+        async def cleanup_league_connection() -> None:
+            """예외·정상 종료 모두에서 리그 접속 상태를 정리한다."""
+            nonlocal disconnected
+            if disconnected:
+                return
+            disconnected = True
+            manager.disconnect_league(code, pid, ws)
+            db.set_league_player_connected(code, pid, False)
+            updated = db.get_league(code)
+            if not updated:
+                return
+            with contextlib.suppress(Exception):
+                await manager.broadcast_league(
+                    code,
+                    {
+                        "type": "player_disconnected",
+                        "playerId": pid,
+                        "name": player["name"],
+                        "league": serialize_league_public(updated),
+                        "notice": f"{player['name']}님의 연결이 끊어졌습니다.",
+                    },
+                )
 
         try:
             while True:
@@ -759,20 +998,13 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
                     continue
 
         except WebSocketDisconnect:
-            manager.disconnect_league(code, pid, ws)
-            db.set_league_player_connected(code, pid, False)
-            updated = db.get_league(code)
-            if updated:
-                await manager.broadcast_league(
-                    code,
-                    {
-                        "type": "player_disconnected",
-                        "playerId": pid,
-                        "name": player["name"],
-                        "league": serialize_league_public(updated),
-                        "notice": f"{player['name']}님의 연결이 끊어졌습니다.",
-                    },
-                )
+            await cleanup_league_connection()
+        except Exception:
+            await cleanup_league_connection()
+        finally:
+            monitor_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await monitor_task
 
     # ================= PWA 정적 파일 서빙 =================
 

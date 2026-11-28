@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 데이터베이스 (Render 무료 플랜은 /tmp 사용)
+gobblet.db
+gobblet.db-*
+*.db
+*.db-wal
+*.db-shm
+
+# OS / 편집기
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

@@ -5,22 +5,26 @@
  * 숨겨진 컵 표시 규칙 준수:
  * - 보드 셀 DOM에는 오직 visibleBoard[cell] (가장 위 컵 1개)만 렌더링한다.
  * - 숨겨진 컵은 화면/DOM에 어떠한 배지나 텍스트로도 노출하지 않는다.
+ *
+ * GitHub Pages(정적 호스팅) 겸용:
+ * - 백엔드(/api/health)가 없는 환경을 감지하면 온라인 카드를 안내 문구와 함께 비활성화한다.
  */
 
-import {
-  applyMove,
-  createInitialState,
-  getVisibleBoard,
-} from './engine.js';
+import { applyMove, createInitialState, getVisibleBoard } from './engine.js';
 import { AI_DIFFICULTIES, chooseAIMove } from './ai.js';
-import { RealtimeSocket, apiRequest } from './network.js';
+import { RealtimeSocket, apiRequest, isStaticHost } from './network.js';
 
 const SIZE_LABELS = { 1: '소형', 2: '중형', 3: '대형' };
 const STORAGE_KEYS = {
   offlineSession: 'gg_offline_session_v1',
   onlineRoom: 'gg_online_room_v1',
   onlineLeague: 'gg_online_league_v1',
+  muted: 'gg_muted_v1',
+  stats: 'gg_ai_stats_v1',
 };
+const DIFFICULTY_ORDER = ['easy', 'normal', 'hard', 'nightmare'];
+const TURN_TIMEOUT_SECONDS = 90; // 상대 무응답 기권 처리 기준
+const AI_DELAY_MS = { easy: 150, normal: 240, hard: 330, nightmare: 430 };
 
 const appState = {
   mode: null, // 'ai' | 'local' | 'online_room' | 'online_league'
@@ -28,7 +32,10 @@ const appState = {
   leagueMaxPlayers: 4,
   localState: null, // 오프라인(AI/2P) 전체 게임 상태
   aiThinking: false,
+  aiTimerId: null,
   selected: null, // { type: 'place', size } | { type: 'move', from } | null
+  undoStack: [],
+  resultRecorded: false,
 
   // 온라인 친구 대전 세션
   roomSession: null, // { code, color, playerId, token }
@@ -43,6 +50,18 @@ const appState = {
   championShownForCode: null,
 
   deferredInstallPrompt: null,
+
+  // 호스팅/부가 기능
+  onlineAvailable: true,
+  staticMode: false,
+  muted: false,
+  stats: { easy: { wins: 0, draws: 0, losses: 0 }, normal: { wins: 0, draws: 0, losses: 0 }, hard: { wins: 0, draws: 0, losses: 0 }, nightmare: { wins: 0, draws: 0, losses: 0 } },
+
+  // 효과음/애니메이션 중복 방지용 렌더 상태
+  sndMoveCount: 0,
+  sndStatus: null,
+  sndBoard: null,
+  animMoveCount: -1,
 };
 
 // DOM 캐시
@@ -62,6 +81,7 @@ function showView(name) {
     el.classList.toggle('active', k === name);
   });
   $('btn-back-home').classList.toggle('hidden', name === 'menu');
+  window.scrollTo(0, 0);
 }
 
 function showToast(message, type = 'info') {
@@ -82,24 +102,229 @@ async function copyToClipboard(text) {
   }
 }
 
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+// ---------- 효과음 & 진동 ----------
+
+let audioCtx = null;
+
+function ensureAudioContext() {
+  if (audioCtx) {
+    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+    return audioCtx;
+  }
+  const Ctor = window.AudioContext || window.webkitAudioContext;
+  if (!Ctor) return null;
+  try {
+    audioCtx = new Ctor();
+  } catch {
+    audioCtx = null;
+  }
+  return audioCtx;
+}
+
+function tone(freq, startOffset, duration, type = 'triangle', peak = 0.06) {
+  const ctx = ensureAudioContext();
+  if (!ctx) return;
+  const start = ctx.currentTime + startOffset;
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, start);
+  gain.gain.setValueAtTime(0.0001, start);
+  gain.gain.exponentialRampToValueAtTime(peak, start + 0.012);
+  gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+  osc.connect(gain).connect(ctx.destination);
+  osc.start(start);
+  osc.stop(start + duration + 0.02);
+}
+
+function playSound(kind) {
+  if (appState.muted) return;
+  switch (kind) {
+    case 'place':
+      tone(620, 0, 0.09, 'triangle', 0.05);
+      break;
+    case 'cover':
+      tone(430, 0, 0.07, 'square', 0.035);
+      tone(300, 0.055, 0.11, 'triangle', 0.05);
+      break;
+    case 'win':
+      [523, 659, 784, 1047].forEach((f, i) => tone(f, i * 0.085, 0.16, 'triangle', 0.055));
+      break;
+    case 'lose':
+      tone(392, 0, 0.16, 'sine', 0.05);
+      tone(262, 0.13, 0.24, 'sine', 0.045);
+      break;
+    case 'draw':
+      tone(440, 0, 0.12, 'sine', 0.045);
+      tone(440, 0.15, 0.14, 'sine', 0.04);
+      break;
+    case 'undo':
+      tone(360, 0, 0.08, 'sine', 0.04);
+      break;
+    default:
+      break;
+  }
+}
+
+function vibrate(pattern) {
+  if (appState.muted) return;
+  if (typeof navigator.vibrate === 'function') {
+    try {
+      navigator.vibrate(pattern);
+    } catch {
+      /* 무시 */
+    }
+  }
+}
+
+function playEndSound(view) {
+  if (view.winner === 'draw') {
+    playSound('draw');
+    vibrate(30);
+    return;
+  }
+  if (appState.mode === 'local') {
+    playSound('win');
+    vibrate([18, 40, 18, 40, 60]);
+    return;
+  }
+  if (view.myColor && view.winner !== view.myColor) {
+    playSound('lose');
+    vibrate(60);
+  } else {
+    playSound('win');
+    vibrate([18, 40, 18, 40, 60]);
+  }
+}
+
+function applyMuteUi() {
+  const btn = $('btn-mute');
+  const label = appState.muted ? '효과음 켜기' : '효과음 끄기';
+  btn.textContent = appState.muted ? '🔇' : '🔊';
+  btn.setAttribute('aria-pressed', String(appState.muted));
+  btn.setAttribute('aria-label', label);
+  btn.title = label;
+  btn.classList.toggle('muted', appState.muted);
+}
+
+// ---------- AI 전적 ----------
+
+function loadStats() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(STORAGE_KEYS.stats) || 'null');
+    if (raw && typeof raw === 'object') {
+      DIFFICULTY_ORDER.forEach((diff) => {
+        const s = raw[diff] || {};
+        appState.stats[diff] = {
+          wins: Number(s.wins) || 0,
+          draws: Number(s.draws) || 0,
+          losses: Number(s.losses) || 0,
+        };
+      });
+    }
+  } catch {
+    /* 저장값이 깨졌으면 기본값 유지 */
+  }
+}
+
+function saveStats() {
+  try {
+    localStorage.setItem(STORAGE_KEYS.stats, JSON.stringify(appState.stats));
+  } catch {
+    /* 저장 실패는 무시 */
+  }
+}
+
+function recordAIResult(view) {
+  if (appState.resultRecorded || appState.mode !== 'ai') return;
+  appState.resultRecorded = true;
+  const diff = appState.aiDifficulty;
+  const s = appState.stats[diff] || { wins: 0, draws: 0, losses: 0 };
+  if (view.winner === 'draw') s.draws += 1;
+  else if (view.winner === 'blue') s.wins += 1;
+  else s.losses += 1;
+  appState.stats[diff] = s;
+  saveStats();
+  renderStats();
+}
+
+function renderStats() {
+  const container = $('ai-record');
+  const parts = [];
+  DIFFICULTY_ORDER.forEach((diff) => {
+    const s = appState.stats[diff];
+    const total = (s?.wins || 0) + (s?.draws || 0) + (s?.losses || 0);
+    if (!total) return;
+    const label = el('strong', null, AI_DIFFICULTIES[diff].label);
+    parts.push(el('span', 'stat-part', ''));
+    const part = parts[parts.length - 1];
+    part.append(label, document.createTextNode(` ${s.wins}승 ${s.draws}무 ${s.losses}패`));
+  });
+  container.replaceChildren();
+  if (parts.length === 0) {
+    container.textContent = '전적: 아직 대전 기록이 없습니다.';
+    return;
+  }
+  container.append(document.createTextNode('전적: '));
+  parts.forEach((part, idx) => {
+    if (idx > 0) container.append(document.createTextNode(' · '));
+    container.append(part);
+  });
+}
+
 // ---------- 네트워크 상태 & PWA 설치 ----------
 
 function updateNetworkStatus() {
   const online = navigator.onLine;
   const badge = $('network-badge');
-  badge.textContent = online ? '온라인' : '오프라인';
-  badge.className = `status-pill ${online ? 'online' : 'offline'}`;
+  if (appState.staticMode) {
+    badge.textContent = '오프라인 전용';
+    badge.className = 'status-pill offline';
+    badge.title = '정적 호스팅(AI·2인용 전용)으로 실행 중입니다.';
+  } else {
+    badge.textContent = online ? '온라인' : '오프라인';
+    badge.className = `status-pill ${online ? 'online' : 'offline'}`;
+    badge.title = '';
+  }
 
+  const usable = online && appState.onlineAvailable;
   document.querySelectorAll('.online-only').forEach((btn) => {
-    btn.disabled = !online;
-    btn.title = online ? '' : '오프라인 상태에서는 사용할 수 없습니다.';
+    btn.disabled = !usable;
+    btn.title = usable
+      ? ''
+      : appState.staticMode
+        ? '정적 호스팅에서는 온라인 대전을 사용할 수 없습니다.'
+        : '오프라인 상태에서는 사용할 수 없습니다.';
+  });
+  document.querySelectorAll('.static-notice').forEach((node) => {
+    node.classList.toggle('hidden', !appState.staticMode);
   });
 }
 
 function registerPWA() {
-  if ('serviceWorker' in navigator) {
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('/sw.js').catch(() => {});
+      navigator.serviceWorker
+        .register('./sw.js')
+        .then((reg) => {
+          reg.addEventListener('updatefound', () => {
+            const installing = reg.installing;
+            if (!installing) return;
+            installing.addEventListener('statechange', () => {
+              if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+                showToast('새 버전이 준비되었습니다. 앱을 다시 열면 적용됩니다.', 'info');
+              }
+            });
+          });
+        })
+        .catch(() => {});
     });
   }
 
@@ -116,6 +341,32 @@ function registerPWA() {
     appState.deferredInstallPrompt = null;
     $('btn-install-pwa').classList.add('hidden');
   });
+}
+
+async function detectOnlineAvailability() {
+  appState.onlineAvailable = true;
+  appState.staticMode = false;
+  if (isStaticHost()) {
+    appState.onlineAvailable = false;
+    appState.staticMode = true;
+    return;
+  }
+  if (!navigator.onLine) return;
+  try {
+    const res = await fetch('./api/health', { cache: 'no-store' });
+    if (res.status === 404) {
+      // 백엔드가 아예 없는 정적 호스팅으로 판단
+      appState.onlineAvailable = false;
+      appState.staticMode = true;
+    } else if (res.ok) {
+      const data = await res.json().catch(() => ({}));
+      appState.onlineAvailable = data.ok === true;
+      appState.staticMode = !appState.onlineAvailable;
+    }
+    // 5xx 등은 서버가 깨어나는 중일 수 있으므로 온라인 기능을 유지한다.
+  } catch {
+    // 네트워크 문제와 정적 호스팅을 구분할 수 없으므로 기능을 유지한다.
+  }
 }
 
 // ---------- 오프라인 상태 저장/복구 ----------
@@ -142,6 +393,7 @@ function clearOfflineSession() {
 function getCurrentGameView() {
   if (appState.mode === 'ai' || appState.mode === 'local') {
     const s = appState.localState;
+    if (!s) return null;
     return {
       visibleBoard: getVisibleBoard(s),
       reserves: s.reserves,
@@ -152,7 +404,7 @@ function getCurrentGameView() {
       winReason: s.winReason,
       moveCount: s.moveCount,
       lastMove: s.lastMove,
-      myColor: appState.mode === 'ai' ? 'blue' : s.turn,
+      myColor: 'blue',
       canAct:
         s.status === 'playing' &&
         (appState.mode === 'local' || (appState.mode === 'ai' && s.turn === 'blue' && !appState.aiThinking)),
@@ -165,6 +417,8 @@ function getCurrentGameView() {
       redConn: null,
       drawOfferBy: null,
       rematchVotes: [],
+      updatedAt: null,
+      bothJoined: true,
     };
   }
 
@@ -184,6 +438,7 @@ function getCurrentGameView() {
       drawOfferBy: r.drawOfferBy,
       rematchVotes: r.rematchVotes || [],
       bothJoined,
+      updatedAt: r.updatedAt || null,
     };
   }
 
@@ -207,6 +462,7 @@ function getCurrentGameView() {
       drawOfferBy: match.drawOfferBy,
       rematchVotes: [],
       matchMeta: match,
+      updatedAt: match.updatedAt || null,
     };
   }
 
@@ -227,6 +483,8 @@ function getWinReasonText(reason) {
       return '양측 합의로 무승부가 확정되었습니다.';
     case 'resign':
       return '상대방의 기권으로 경기가 종료되었습니다.';
+    case 'timeout':
+      return '상대방이 제한 시간 내에 수를 두지 않아 기권 처리되었습니다.';
     default:
       return '경기가 종료되었습니다.';
   }
@@ -234,7 +492,7 @@ function getWinReasonText(reason) {
 
 function renderReserveTray(color, view) {
   const container = $(`reserve-${color}`);
-  container.innerHTML = '';
+  container.replaceChildren();
   const reserves = view.reserves[color];
 
   [3, 2, 1].forEach((size) => {
@@ -242,6 +500,7 @@ function renderReserveTray(color, view) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'reserve-item';
+    btn.dataset.size = String(size);
     const isMyTray = view.canAct && view.turn === color;
     const isSelected =
       appState.selected &&
@@ -251,12 +510,12 @@ function renderReserveTray(color, view) {
 
     if (isSelected) btn.classList.add('selected');
     btn.disabled = !isMyTray || count <= 0;
+    btn.setAttribute('aria-label', `${SIZE_LABELS[size]} 컵 ${count}개 남음`);
 
-    btn.innerHTML = `
-      <span class="cup-mini ${color} size-${size}">${SIZE_LABELS[size][0]}</span>
-      <span class="reserve-label">${SIZE_LABELS[size]}</span>
-      <span class="reserve-count">${count}개</span>
-    `;
+    const cup = el('span', `cup-mini ${color} size-${size}`, SIZE_LABELS[size][0]);
+    const label = el('span', 'reserve-label', SIZE_LABELS[size]);
+    const countEl = el('span', 'reserve-count', `${count}개`);
+    btn.append(cup, label, countEl);
 
     btn.addEventListener('click', () => {
       if (!isMyTray || count <= 0) return;
@@ -265,6 +524,7 @@ function renderReserveTray(color, view) {
       } else {
         appState.selected = { type: 'place', size };
       }
+      playSound('place');
       renderGameView();
     });
 
@@ -287,17 +547,51 @@ function isLegalTargetForSelection(cellIndex, view) {
   return false;
 }
 
+/**
+ * 새 수/종료 여부를 감지해 효과음·진동을 울린다.
+ * 같은 moveCount로 다시 렌더링될 때(선택 변경 등)는 조용히 넘어간다.
+ */
+function announceMove(view) {
+  const prevStatus = appState.sndStatus;
+  const prevCount = appState.sndMoveCount;
+  const prevBoard = appState.sndBoard;
+  const isNewMove = view.moveCount > prevCount;
+  const justFinished = view.status === 'finished' && prevStatus !== 'finished';
+
+  if (justFinished) {
+    playEndSound(view);
+  } else if (isNewMove && view.lastMove) {
+    const target = view.lastMove.to;
+    const hadCupUnder = Boolean(prevBoard && prevBoard[target]);
+    playSound(hadCupUnder ? 'cover' : 'place');
+    vibrate(hadCupUnder ? 22 : 12);
+  }
+
+  appState.sndMoveCount = view.moveCount;
+  appState.sndStatus = view.status;
+  appState.sndBoard = view.visibleBoard.slice();
+  return { isNewMove, justFinished };
+}
+
 function renderGameView() {
   const view = getCurrentGameView();
   if (!view) return;
 
   const isOnlineRoom = appState.mode === 'online_room';
   const isOnlineLeague = appState.mode === 'online_league';
+  const isOffline = appState.mode === 'ai' || appState.mode === 'local';
 
+  const { isNewMove } = announceMove(view);
+  const shouldAnimate = isNewMove || view.moveCount !== appState.animMoveCount;
+  appState.animMoveCount = view.moveCount;
+
+  if (view.status === 'finished') recordAIResult(view);
+
+  $('game-layout').dataset.myColor = view.myColor === 'red' ? 'red' : 'blue';
   $('online-room-bar').classList.toggle('hidden', !isOnlineRoom && !isOnlineLeague);
-  $('btn-new-game').classList.toggle('hidden', isOnlineRoom || isOnlineLeague);
+  $('btn-new-game').classList.toggle('hidden', !isOffline);
   $('btn-back-to-league').classList.toggle('hidden', !isOnlineLeague);
-  $('btn-restart-after-end').classList.toggle('hidden', isOnlineRoom || isOnlineLeague);
+  $('btn-restart-after-end').classList.toggle('hidden', !isOffline);
 
   if (isOnlineRoom && appState.roomSession) {
     $('room-mode-label').textContent = '친구 대전 방';
@@ -312,8 +606,10 @@ function renderGameView() {
   // 플레이어 이름 & 접속 배지
   $('blue-player-name').textContent = view.blueName;
   $('red-player-name').textContent = view.redName;
-  $('blue-role-label').textContent = view.myColor === 'blue' && (isOnlineRoom || isOnlineLeague) ? '나 (파랑)' : '파란색';
-  $('red-role-label').textContent = view.myColor === 'red' && (isOnlineRoom || isOnlineLeague) ? '나 (빨강)' : '빨간색';
+  $('blue-role-label').textContent =
+    view.myColor === 'blue' && (isOnlineRoom || isOnlineLeague) ? '나 (파랑)' : '파란색';
+  $('red-role-label').textContent =
+    view.myColor === 'red' && (isOnlineRoom || isOnlineLeague) ? '나 (빨강)' : '빨간색';
 
   ['blue', 'red'].forEach((c) => {
     const connVal = c === 'blue' ? view.blueConn : view.redConn;
@@ -328,7 +624,7 @@ function renderGameView() {
     $(`panel-${c}`).classList.toggle('active-turn', view.status === 'playing' && view.turn === c);
   });
 
-  // 무승부 / 기권 컨트롤 (온라인)
+  // 무승부 / 기권 / 되돌리기 컨트롤
   const canOnlineControl = (isOnlineRoom && view.bothJoined) || (isOnlineLeague && Boolean(view.myColor));
   const showDrawOffer = canOnlineControl && view.status === 'playing' && view.drawOfferBy !== view.myColor;
   const showDrawAccept =
@@ -336,6 +632,11 @@ function renderGameView() {
   $('btn-draw-offer').classList.toggle('hidden', !showDrawOffer || showDrawAccept);
   $('btn-draw-accept').classList.toggle('hidden', !showDrawAccept);
   $('btn-resign').classList.toggle('hidden', !canOnlineControl || view.status !== 'playing');
+
+  const undoBtn = $('btn-undo');
+  const canUndo = isOffline && view.status === 'playing' && appState.undoStack.length > 0;
+  undoBtn.classList.toggle('hidden', !isOffline);
+  undoBtn.disabled = !canUndo;
 
   // 차례 표시
   const turnEl = $('turn-indicator');
@@ -386,14 +687,13 @@ function renderGameView() {
 
   // 3x3 보드 렌더 (오직 visibleBoard[i] 최상단 컵 1개만 DOM에 표시, 숨겨진 컵은 절대 표시하지 않음)
   const boardEl = $('game-board');
-  boardEl.innerHTML = '';
+  boardEl.replaceChildren();
 
   for (let i = 0; i < 9; i++) {
     const cell = document.createElement('button');
     cell.type = 'button';
     cell.className = 'board-cell';
     cell.dataset.cell = String(i);
-    cell.setAttribute('aria-label', `${Math.floor(i / 3) + 1}행 ${(i % 3) + 1}열`);
 
     const topCup = view.visibleBoard[i];
     const isSelectedFrom =
@@ -401,6 +701,12 @@ function renderGameView() {
     const isLegal = isLegalTargetForSelection(i, view);
     const isWinCell = Array.isArray(view.winLine) && view.winLine.includes(i);
     const isLast = view.lastMove && view.lastMove.to === i;
+
+    const cupText = topCup
+      ? `${topCup.owner === 'blue' ? '파란색' : '빨간색'} ${SIZE_LABELS[topCup.size]} 컵`
+      : '빈 칸';
+    cell.setAttribute('aria-label', `${Math.floor(i / 3) + 1}행 ${(i % 3) + 1}열, ${cupText}`);
+    cell.setAttribute('role', 'gridcell');
 
     if (isSelectedFrom) cell.classList.add('selected');
     if (isLegal) cell.classList.add('legal-target');
@@ -411,6 +717,9 @@ function renderGameView() {
       const cupEl = document.createElement('div');
       cupEl.className = `cup ${topCup.owner} size-${topCup.size}`;
       cupEl.textContent = SIZE_LABELS[topCup.size][0];
+      if (isLast && shouldAnimate) {
+        cupEl.className += view.lastMove.type === 'move' ? ' cover' : ' pop';
+      }
       cell.appendChild(cupEl);
     }
 
@@ -434,6 +743,20 @@ function renderGameView() {
   } else {
     hint.textContent = '선택한 컵을 이동할 초록색 칸을 선택하세요.';
   }
+
+  updateIdleUi(view);
+}
+
+function updateIdleUi(view) {
+  const btn = $('btn-claim-timeout');
+  const isRoom = appState.mode === 'online_room';
+  if (!isRoom || view.status !== 'playing' || !view.myColor || !view.updatedAt) {
+    btn.classList.add('hidden');
+    return;
+  }
+  const idleSeconds = Math.max(0, Date.now() / 1000 - view.updatedAt);
+  const opponentTurn = view.turn !== view.myColor;
+  btn.classList.toggle('hidden', !(opponentTurn && idleSeconds >= TURN_TIMEOUT_SECONDS));
 }
 
 function handleCellClick(cellIndex, view) {
@@ -461,6 +784,7 @@ function handleCellClick(cellIndex, view) {
   // 자기 컵 선택 -> 이동 출발지로 지정
   if (topCup && topCup.owner === view.turn) {
     appState.selected = { type: 'move', from: cellIndex };
+    playSound('place');
     renderGameView();
     return;
   }
@@ -470,18 +794,26 @@ function handleCellClick(cellIndex, view) {
   }
 }
 
+function pushUndo(state) {
+  appState.undoStack.push(state);
+  if (appState.undoStack.length > 60) appState.undoStack.shift();
+}
+
 function executeMove(move) {
   if (appState.mode === 'ai' || appState.mode === 'local') {
+    const before = appState.localState;
     try {
-      appState.localState = applyMove(appState.localState, appState.localState.turn, move);
-      saveOfflineSession();
-      renderGameView();
-
-      if (appState.mode === 'ai' && appState.localState.status === 'playing' && appState.localState.turn === 'red') {
-        triggerAITurn();
-      }
+      appState.localState = applyMove(before, before.turn, move);
     } catch (err) {
       showToast(err.message, 'error');
+      return;
+    }
+    pushUndo(before);
+    saveOfflineSession();
+    renderGameView();
+
+    if (appState.mode === 'ai' && appState.localState.status === 'playing' && appState.localState.turn === 'red') {
+      triggerAITurn();
     }
     return;
   }
@@ -508,34 +840,106 @@ function executeMove(move) {
   }
 }
 
+function cancelAITimer() {
+  if (appState.aiTimerId !== null) {
+    clearTimeout(appState.aiTimerId);
+    appState.aiTimerId = null;
+  }
+  appState.aiThinking = false;
+}
+
 function triggerAITurn() {
+  if (
+    appState.mode !== 'ai' ||
+    !appState.localState ||
+    appState.localState.status !== 'playing' ||
+    appState.localState.turn !== 'red'
+  ) {
+    return;
+  }
+  cancelAITimer();
   appState.aiThinking = true;
   renderGameView();
 
-  window.setTimeout(() => {
-    if (appState.mode !== 'ai' || !appState.localState || appState.localState.status !== 'playing') {
+  const snapshot = appState.localState;
+  const delay = AI_DELAY_MS[appState.aiDifficulty] ?? 240;
+
+  appState.aiTimerId = window.setTimeout(() => {
+    appState.aiTimerId = null;
+    if (
+      appState.mode !== 'ai' ||
+      appState.localState !== snapshot ||
+      snapshot.status !== 'playing' ||
+      snapshot.turn !== 'red'
+    ) {
       appState.aiThinking = false;
+      renderGameView();
       return;
     }
-    const aiMove = chooseAIMove(appState.localState, appState.aiDifficulty);
+
+    let aiMove = null;
+    try {
+      aiMove = chooseAIMove(snapshot, appState.aiDifficulty);
+    } catch (err) {
+      console.warn('AI 계산 실패', err);
+    }
     appState.aiThinking = false;
+
     if (aiMove) {
-      appState.localState = applyMove(appState.localState, 'red', aiMove);
-      saveOfflineSession();
+      try {
+        appState.localState = applyMove(snapshot, 'red', aiMove);
+        saveOfflineSession();
+      } catch (err) {
+        console.warn('AI 수 적용 실패', err);
+      }
     }
     renderGameView();
-  }, 220);
+  }, delay);
+}
+
+function handleUndo() {
+  if (!(appState.mode === 'ai' || appState.mode === 'local')) return;
+  if (!appState.localState || appState.localState.status !== 'playing') return;
+  if (appState.undoStack.length === 0) {
+    showToast('되돌릴 수가 없습니다.', 'info');
+    renderGameView();
+    return;
+  }
+
+  cancelAITimer();
+  const prev = appState.undoStack.pop();
+  appState.localState = prev;
+  appState.selected = null;
+
+  // 되돌린 상태를 기준으로 렌더 상태를 맞춰 효과음이 중복되지 않게 한다.
+  appState.sndMoveCount = prev.moveCount;
+  appState.sndStatus = prev.status;
+  appState.sndBoard = getVisibleBoard(prev);
+  appState.animMoveCount = prev.moveCount;
+
+  saveOfflineSession();
+  playSound('undo');
+  vibrate(10);
+  renderGameView();
+  showToast('한 수 되돌렸습니다.', 'info');
 }
 
 // ---------- 오프라인 모드 시작 ----------
 
 function startOfflineGame(mode) {
   disconnectAllSockets();
+  cancelAITimer();
   appState.mode = mode;
   appState.selected = null;
-  appState.aiThinking = false;
+  appState.undoStack = [];
+  appState.resultRecorded = false;
   appState.localState = createInitialState('blue');
+  appState.sndMoveCount = 0;
+  appState.sndStatus = 'playing';
+  appState.sndBoard = getVisibleBoard(appState.localState);
+  appState.animMoveCount = 0;
   $('game-alert-banner').classList.add('hidden');
+  $('btn-claim-timeout').classList.add('hidden');
   saveOfflineSession();
   showView('game');
   renderGameView();
@@ -551,6 +955,7 @@ function setWsBadge(elId, status) {
     reconnecting: ['재접속 중...', 'reconnecting'],
     offline: ['오프라인', 'offline'],
     closed: ['연결 종료', 'offline'],
+    expired: ['세션 만료', 'offline'],
   };
   const [text, cls] = map[status] || ['연결 대기', 'reconnecting'];
   badge.textContent = text;
@@ -563,9 +968,21 @@ function connectRoomSocket(session) {
   localStorage.setItem(STORAGE_KEYS.onlineRoom, JSON.stringify(session));
 
   appState.roomSocket = new RealtimeSocket(
-    `/ws/room/${encodeURIComponent(session.code)}?token=${encodeURIComponent(session.token)}`,
+    `./ws/room/${encodeURIComponent(session.code)}?token=${encodeURIComponent(session.token)}`,
     {
       onStatus: (st) => setWsBadge('ws-status-badge', st),
+      onExpired: () => {
+        showToast('방 세션이 만료되었습니다. 새 방을 만들어 주세요.', 'error');
+        if (appState.roomSocket) {
+          appState.roomSocket.close();
+          appState.roomSocket = null;
+        }
+        localStorage.removeItem(STORAGE_KEYS.onlineRoom);
+        appState.roomSession = null;
+        appState.roomData = null;
+        appState.mode = null;
+        showView('menu');
+      },
       onMessage: (msg) => {
         if (msg.type === 'error') {
           showToast(msg.message, 'error');
@@ -577,6 +994,9 @@ function connectRoomSocket(session) {
           const banner = $('game-alert-banner');
           if (msg.type === 'player_disconnected') {
             banner.textContent = msg.notice || '상대방의 접속이 끊어졌습니다.';
+            banner.classList.remove('hidden');
+          } else if (msg.type === 'idle_notice') {
+            banner.textContent = msg.notice || '상대방의 응답이 없습니다.';
             banner.classList.remove('hidden');
           } else {
             banner.classList.add('hidden');
@@ -594,7 +1014,7 @@ function connectRoomSocket(session) {
 async function handleCreateRoom() {
   const name = $('online-player-name').value.trim() || '파란색 플레이어';
   try {
-    const res = await apiRequest('/api/rooms', {
+    const res = await apiRequest('./api/rooms', {
       method: 'POST',
       body: JSON.stringify({ name }),
     });
@@ -623,7 +1043,7 @@ async function handleJoinRoom() {
     return;
   }
   try {
-    const res = await apiRequest(`/api/rooms/${encodeURIComponent(code)}/join`, {
+    const res = await apiRequest(`./api/rooms/${encodeURIComponent(code)}/join`, {
       method: 'POST',
       body: JSON.stringify({ name }),
     });
@@ -652,7 +1072,9 @@ function leaveOnlineRoom() {
   appState.roomSession = null;
   appState.roomData = null;
   appState.selected = null;
+  appState.mode = null;
   localStorage.removeItem(STORAGE_KEYS.onlineRoom);
+  $('game-alert-banner').classList.add('hidden');
   showView('menu');
 }
 
@@ -664,11 +1086,23 @@ function connectLeagueSocket(session) {
   localStorage.setItem(STORAGE_KEYS.onlineLeague, JSON.stringify(session));
 
   appState.leagueSocket = new RealtimeSocket(
-    `/ws/league/${encodeURIComponent(session.code)}?token=${encodeURIComponent(session.token)}`,
+    `./ws/league/${encodeURIComponent(session.code)}?token=${encodeURIComponent(session.token)}`,
     {
       onStatus: (st) => {
         setWsBadge('league-ws-badge', st);
         if (appState.mode === 'online_league') setWsBadge('ws-status-badge', st);
+      },
+      onExpired: () => {
+        showToast('리그 세션이 만료되었습니다. 새 리그를 만들어 주세요.', 'error');
+        if (appState.leagueSocket) {
+          appState.leagueSocket.close();
+          appState.leagueSocket = null;
+        }
+        localStorage.removeItem(STORAGE_KEYS.onlineLeague);
+        appState.leagueSession = null;
+        appState.leagueData = null;
+        appState.mode = null;
+        showView('menu');
       },
       onMessage: (msg) => {
         if (msg.type === 'error') {
@@ -719,7 +1153,7 @@ function connectLeagueSocket(session) {
 async function handleCreateLeague() {
   const name = $('league-player-name').value.trim() || '방장';
   try {
-    const res = await apiRequest('/api/leagues', {
+    const res = await apiRequest('./api/leagues', {
       method: 'POST',
       body: JSON.stringify({ name, maxPlayers: appState.leagueMaxPlayers }),
     });
@@ -747,7 +1181,7 @@ async function handleJoinLeague() {
     return;
   }
   try {
-    const res = await apiRequest(`/api/leagues/${encodeURIComponent(code)}/join`, {
+    const res = await apiRequest(`./api/leagues/${encodeURIComponent(code)}/join`, {
       method: 'POST',
       body: JSON.stringify({ name }),
     });
@@ -794,14 +1228,11 @@ function renderLeagueDashboard() {
     startBtn.disabled = L.players.length < 2;
 
     const list = $('league-players-list');
-    list.innerHTML = '';
+    list.replaceChildren();
     L.players.forEach((p) => {
       const li = document.createElement('li');
-      const hostTag = p.id === L.hostPlayerId ? ' (방장)' : '';
-      li.innerHTML = `
-        <span>${p.name}${hostTag}</span>
-        <span class="conn-tag ${p.connected ? '' : 'off'}">${p.connected ? '접속중' : '오프라인'}</span>
-      `;
+      li.append(el('span', null, p.id === L.hostPlayerId ? `${p.name} (방장)` : p.name));
+      li.append(el('span', `conn-tag ${p.connected ? '' : 'off'}`, p.connected ? '접속중' : '오프라인'));
       list.appendChild(li);
     });
   }
@@ -809,42 +1240,54 @@ function renderLeagueDashboard() {
   // 우승 화면 바로가기 버튼
   $('btn-view-champion').classList.toggle('hidden', !(L.status === 'finished' && L.champion));
 
-  // 실시간 순위표
+  // 실시간 순위표 (닉네임은 항상 textContent로만 렌더링 -> XSS 차단)
   const tbody = $('league-standings-body');
-  tbody.innerHTML = '';
+  tbody.replaceChildren();
   L.standings.forEach((row) => {
     const tr = document.createElement('tr');
     if (row.tied) tr.className = 'tied-row';
     const gdStr = row.goalDiff > 0 ? `+${row.goalDiff}` : String(row.goalDiff);
     const rankStr = row.tied ? `${row.rank}위(동률)` : `${row.rank}위`;
-    tr.innerHTML = `
-      <td><strong>${rankStr}</strong></td>
-      <td>${row.name}</td>
-      <td>${row.played}</td>
-      <td>${row.wins}</td>
-      <td>${row.draws}</td>
-      <td>${row.losses}</td>
-      <td><strong>${row.points}</strong></td>
-      <td>${gdStr}</td>
-    `;
+    const rankTd = document.createElement('td');
+    rankTd.appendChild(el('strong', null, rankStr));
+    tr.append(
+      rankTd,
+      el('td', null, row.name),
+      el('td', null, row.played),
+      el('td', null, row.wins),
+      el('td', null, row.draws),
+      el('td', null, row.losses)
+    );
+    const pointsTd = document.createElement('td');
+    pointsTd.appendChild(el('strong', null, row.points));
+    tr.append(pointsTd, el('td', null, gdStr));
     tbody.appendChild(tr);
   });
 
   // 경기 일정 및 결과
   const matchesEl = $('league-matches-list');
-  matchesEl.innerHTML = '';
+  matchesEl.replaceChildren();
   if (L.matches.length === 0) {
-    matchesEl.innerHTML = '<p class="muted">리그가 시작되면 라운드 로빈 경기 일정이 생성됩니다.</p>';
+    matchesEl.appendChild(el('p', 'muted', '리그가 시작되면 라운드 로빈 경기 일정이 생성됩니다.'));
     return;
   }
 
   const myId = appState.leagueSession?.playerId;
   L.matches.forEach((m, idx) => {
-    const card = document.createElement('div');
-    card.className = `match-card ${m.stage === 'playoff' ? 'playoff' : ''}`;
+    const card = el('div', `match-card ${m.stage === 'playoff' ? 'playoff' : ''}`);
+    const info = el('div', 'match-info');
 
     const stageLabel =
       m.stage === 'playoff' ? `순위 결정전 #${m.roundNum}` : `정규 경기 #${idx + 1} (${m.roundNum}R)`;
+    info.appendChild(el('span', 'match-stage', stageLabel));
+
+    const players = el('span', 'match-players');
+    players.append(
+      el('span', 'text-blue', m.bluePlayerName),
+      document.createTextNode(' vs '),
+      el('span', 'text-red', m.redPlayerName)
+    );
+    info.appendChild(players);
 
     let statusText = '대기 중';
     if (m.status === 'playing') statusText = '경기 진행 중';
@@ -855,37 +1298,39 @@ function renderLeagueDashboard() {
         statusText = `${wName} 승 (${m.blueScore} : ${m.redScore})`;
       }
     }
+    info.appendChild(el('span', 'match-result-tag', statusText));
 
     const isParticipant = myId === m.bluePlayerId || myId === m.redPlayerId;
-    const actionBtnHtml =
-      m.status === 'finished'
-        ? `<button class="btn btn-xs btn-ghost" data-open-match="${m.id}" type="button">보드 보기</button>`
-        : isParticipant
-          ? `<button class="btn btn-xs btn-primary" data-open-match="${m.id}" type="button">${m.status === 'playing' ? '이어서 플레이' : '경기 시작'}</button>`
-          : `<button class="btn btn-xs btn-secondary" data-open-match="${m.id}" type="button">관전</button>`;
-
-    card.innerHTML = `
-      <div class="match-info">
-        <span class="match-stage">${stageLabel}</span>
-        <span class="match-players"><span class="text-blue">${m.bluePlayerName}</span> vs <span class="text-red">${m.redPlayerName}</span></span>
-        <span class="match-result-tag">${statusText}</span>
-      </div>
-      <div>${actionBtnHtml}</div>
-    `;
-
-    card.querySelector('[data-open-match]').addEventListener('click', () => {
+    let actionText;
+    let actionClass = 'btn btn-xs ';
+    if (m.status === 'finished') {
+      actionText = '보드 보기';
+      actionClass += 'btn-ghost';
+    } else if (isParticipant) {
+      actionText = m.status === 'playing' ? '이어서 플레이' : '경기 시작';
+      actionClass += 'btn-primary';
+    } else {
+      actionText = '관전';
+      actionClass += 'btn-secondary';
+    }
+    const actionBtn = el('button', actionClass, actionText);
+    actionBtn.type = 'button';
+    actionBtn.addEventListener('click', () => {
       appState.mode = 'online_league';
       appState.activeLeagueMatchId = m.id;
       appState.selected = null;
       if (isParticipant && m.status === 'pending' && appState.leagueSocket) {
         try {
           appState.leagueSocket.send({ type: 'start_match', matchId: m.id });
-        } catch {}
+        } catch {
+          /* 무시 */
+        }
       }
       showView('game');
       renderGameView();
     });
 
+    card.append(info, actionBtn);
     matchesEl.appendChild(card);
   });
 }
@@ -899,19 +1344,22 @@ function renderChampionView() {
   $('champion-record').textContent = `승점 ${c.points}점 (${c.wins}승 ${c.draws}무 ${c.losses}패 · 득실차 ${gdStr})`;
 
   const tbody = $('champion-standings-body');
-  tbody.innerHTML = '';
+  tbody.replaceChildren();
   L.standings.forEach((row) => {
     const tr = document.createElement('tr');
     const gd = row.goalDiff > 0 ? `+${row.goalDiff}` : String(row.goalDiff);
-    tr.innerHTML = `
-      <td><strong>${row.rank}위</strong></td>
-      <td>${row.name}</td>
-      <td>${row.wins}</td>
-      <td>${row.draws}</td>
-      <td>${row.losses}</td>
-      <td><strong>${row.points}</strong></td>
-      <td>${gd}</td>
-    `;
+    const rankTd = document.createElement('td');
+    rankTd.appendChild(el('strong', null, `${row.rank}위`));
+    tr.append(
+      rankTd,
+      el('td', null, row.name),
+      el('td', null, row.wins),
+      el('td', null, row.draws),
+      el('td', null, row.losses)
+    );
+    const pointsTd = document.createElement('td');
+    pointsTd.appendChild(el('strong', null, row.points));
+    tr.append(pointsTd, el('td', null, gd));
     tbody.appendChild(tr);
   });
 }
@@ -925,6 +1373,7 @@ function leaveOnlineLeague() {
   appState.leagueData = null;
   appState.activeLeagueMatchId = null;
   appState.championShownForCode = null;
+  appState.mode = null;
   localStorage.removeItem(STORAGE_KEYS.onlineLeague);
   showView('menu');
 }
@@ -940,15 +1389,71 @@ function disconnectAllSockets() {
   }
 }
 
+// ---------- 메인 메뉴 복귀 ----------
+
+function goHome() {
+  cancelAITimer();
+  const wasOnline = appState.mode === 'online_room' || appState.mode === 'online_league';
+  if (appState.mode === 'online_room') leaveOnlineRoom();
+  else if (appState.mode === 'online_league') leaveOnlineLeague();
+  else {
+    disconnectAllSockets();
+    clearOfflineSession();
+    appState.localState = null;
+    appState.mode = null;
+    appState.selected = null;
+    appState.undoStack = [];
+    appState.resultRecorded = false;
+    showView('menu');
+  }
+  if (wasOnline) showToast('온라인 대전에서 나왔습니다.', 'info');
+  renderStats();
+}
+
+// ---------- 모달 ----------
+
+let confirmResolver = null;
+
+function showConfirm({ title = '확인', message = '', okText = '확인', cancelText = '취소' } = {}) {
+  return new Promise((resolve) => {
+    if (confirmResolver) {
+      confirmResolver(false);
+      confirmResolver = null;
+    }
+    confirmResolver = resolve;
+    $('confirm-title').textContent = title;
+    $('confirm-message').textContent = message;
+    $('btn-confirm-ok').textContent = okText;
+    $('btn-confirm-cancel').textContent = cancelText;
+    $('confirm-modal').classList.remove('hidden');
+  });
+}
+
+function closeConfirm(result) {
+  $('confirm-modal').classList.add('hidden');
+  const resolver = confirmResolver;
+  confirmResolver = null;
+  if (resolver) resolver(result);
+}
+
+function openHelpModal() {
+  $('help-modal').classList.remove('hidden');
+  $('btn-help-ok').focus();
+}
+
+function closeHelpModal() {
+  $('help-modal').classList.add('hidden');
+}
+
 // ---------- 새로고침 후 자동 복구 ----------
 
 async function tryRestoreSession() {
   // 1) 온라인 친구 대전 세션 복구
   const savedRoom = localStorage.getItem(STORAGE_KEYS.onlineRoom);
-  if (savedRoom && navigator.onLine) {
+  if (savedRoom && navigator.onLine && appState.onlineAvailable) {
     try {
       const session = JSON.parse(savedRoom);
-      const res = await apiRequest(`/api/rooms/${encodeURIComponent(session.code)}`);
+      const res = await apiRequest(`./api/rooms/${encodeURIComponent(session.code)}`);
       appState.roomData = res.room;
       appState.mode = 'online_room';
       connectRoomSocket(session);
@@ -963,10 +1468,10 @@ async function tryRestoreSession() {
 
   // 2) 온라인 리그 세션 복구
   const savedLeague = localStorage.getItem(STORAGE_KEYS.onlineLeague);
-  if (savedLeague && navigator.onLine) {
+  if (savedLeague && navigator.onLine && appState.onlineAvailable) {
     try {
       const session = JSON.parse(savedLeague);
-      const res = await apiRequest(`/api/leagues/${encodeURIComponent(session.code)}`);
+      const res = await apiRequest(`./api/leagues/${encodeURIComponent(session.code)}`);
       appState.leagueData = res.league;
       connectLeagueSocket(session);
       renderLeagueDashboard();
@@ -984,12 +1489,24 @@ async function tryRestoreSession() {
     try {
       const data = JSON.parse(savedOffline);
       if (data.state && data.state.status === 'playing' && data.state.moveCount > 0) {
-        appState.mode = data.mode;
+        appState.mode = data.mode === 'local' ? 'local' : 'ai';
         appState.aiDifficulty = data.aiDifficulty || 'easy';
         appState.localState = data.state;
+        appState.undoStack = [];
+        appState.resultRecorded = false;
+        appState.sndMoveCount = data.state.moveCount;
+        appState.sndStatus = data.state.status;
+        appState.sndBoard = getVisibleBoard(data.state);
+        appState.animMoveCount = data.state.moveCount;
         showView('game');
         renderGameView();
         showToast('진행 중이던 오프라인 게임을 복구했습니다.', 'info');
+        // AI 차례에 새로고침한 경우 AI가 이어서 두도록 한다.
+        if (appState.mode === 'ai' && data.state.turn === 'red') {
+          triggerAITurn();
+        }
+      } else {
+        clearOfflineSession();
       }
     } catch {
       clearOfflineSession();
@@ -1000,13 +1517,48 @@ async function tryRestoreSession() {
 // ---------- 이벤트 바인딩 ----------
 
 function bindEvents() {
-  $('brand-home').addEventListener('click', () => {
-    clearOfflineSession();
-    showView('menu');
+  $('brand-home').addEventListener('click', goHome);
+  $('btn-back-home').addEventListener('click', goHome);
+
+  // 효과음 토글
+  $('btn-mute').addEventListener('click', () => {
+    appState.muted = !appState.muted;
+    try {
+      localStorage.setItem(STORAGE_KEYS.muted, appState.muted ? '1' : '0');
+    } catch {
+      /* 무시 */
+    }
+    applyMuteUi();
+    if (!appState.muted) {
+      playSound('place');
+      showToast('효과음을 켰습니다.', 'info');
+    } else {
+      showToast('효과음을 껐습니다.', 'info');
+    }
   });
-  $('btn-back-home').addEventListener('click', () => {
-    clearOfflineSession();
-    showView('menu');
+
+  // 규칙 도움말
+  ['btn-help', 'btn-help-hero', 'btn-help-rules'].forEach((id) => {
+    const node = $(id);
+    if (node) node.addEventListener('click', openHelpModal);
+  });
+  $('btn-help-close').addEventListener('click', closeHelpModal);
+  $('btn-help-ok').addEventListener('click', closeHelpModal);
+  $('help-modal').addEventListener('click', (e) => {
+    if (e.target === $('help-modal')) closeHelpModal();
+  });
+
+  // 확인 모달
+  $('btn-confirm-ok').addEventListener('click', () => closeConfirm(true));
+  $('btn-confirm-cancel').addEventListener('click', () => closeConfirm(false));
+  $('btn-confirm-close').addEventListener('click', () => closeConfirm(false));
+  $('confirm-modal').addEventListener('click', (e) => {
+    if (e.target === $('confirm-modal')) closeConfirm(false);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (!$('confirm-modal').classList.contains('hidden')) closeConfirm(false);
+    else if (!$('help-modal').classList.contains('hidden')) closeHelpModal();
   });
 
   // AI 난이도 선택
@@ -1031,17 +1583,54 @@ function bindEvents() {
   $('btn-start-ai').addEventListener('click', () => startOfflineGame('ai'));
   $('btn-start-local').addEventListener('click', () => startOfflineGame('local'));
   $('btn-open-online').addEventListener('click', () => {
+    if (!appState.onlineAvailable) {
+      showToast('온라인 대전은 서버 배포 시 이용 가능합니다.', 'info');
+      return;
+    }
     if (!navigator.onLine) return showToast('오프라인 상태에서는 온라인 대전을 이용할 수 없습니다.', 'error');
     showView('onlineLobby');
   });
   $('btn-open-league').addEventListener('click', () => {
+    if (!appState.onlineAvailable) {
+      showToast('온라인 리그전은 서버 배포 시 이용 가능합니다.', 'info');
+      return;
+    }
     if (!navigator.onLine) return showToast('오프라인 상태에서는 온라인 리그전을 이용할 수 없습니다.', 'error');
     showView('leagueLobby');
   });
 
   // 게임 화면 컨트롤
-  $('btn-new-game').addEventListener('click', () => startOfflineGame(appState.mode));
-  $('btn-restart-after-end').addEventListener('click', () => startOfflineGame(appState.mode));
+  $('btn-new-game').addEventListener('click', async () => {
+    if (!(appState.mode === 'ai' || appState.mode === 'local')) return;
+    const st = appState.localState;
+    if (st && st.status === 'playing' && st.moveCount > 0) {
+      const ok = await showConfirm({
+        title: '새 게임',
+        message: '진행 중인 판을 그만두고 새 게임을 시작할까요?',
+        okText: '새 게임 시작',
+        cancelText: '계속 두기',
+      });
+      if (!ok) return;
+    }
+    startOfflineGame(appState.mode);
+  });
+
+  $('btn-restart-after-end').addEventListener('click', async () => {
+    if (!(appState.mode === 'ai' || appState.mode === 'local')) return;
+    const st = appState.localState;
+    if (st && st.status === 'playing' && st.moveCount > 0) {
+      const ok = await showConfirm({
+        title: '다시 하기',
+        message: '진행 중인 판을 그만두고 다시 시작할까요?',
+        okText: '다시 시작',
+        cancelText: '계속 두기',
+      });
+      if (!ok) return;
+    }
+    startOfflineGame(appState.mode);
+  });
+
+  $('btn-undo').addEventListener('click', handleUndo);
 
   $('btn-copy-room-code').addEventListener('click', () => {
     const code = $('room-code-display').textContent;
@@ -1051,12 +1640,15 @@ function bindEvents() {
   $('btn-leave-room').addEventListener('click', () => {
     if (appState.mode === 'online_room') leaveOnlineRoom();
     else if (appState.mode === 'online_league') {
+      appState.mode = 'online_league';
+      appState.activeLeagueMatchId = null;
       showView('leagueDashboard');
       renderLeagueDashboard();
     }
   });
 
   $('btn-back-to-league').addEventListener('click', () => {
+    appState.activeLeagueMatchId = null;
     showView('leagueDashboard');
     renderLeagueDashboard();
   });
@@ -1083,8 +1675,24 @@ function bindEvents() {
     }
   });
 
-  $('btn-resign').addEventListener('click', () => {
-    if (!window.confirm('정말 기권하시겠습니까?')) return;
+  $('btn-claim-timeout').addEventListener('click', () => {
+    if (appState.mode === 'online_room' && appState.roomSocket) {
+      try {
+        appState.roomSocket.send({ type: 'claim_timeout' });
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+  });
+
+  $('btn-resign').addEventListener('click', async () => {
+    const ok = await showConfirm({
+      title: '기권',
+      message: '정말 기권하시겠습니까? 상대방의 승리로 경기가 종료됩니다.',
+      okText: '기권하기',
+      cancelText: '취소',
+    });
+    if (!ok) return;
     if (appState.mode === 'online_room' && appState.roomSocket) {
       appState.roomSocket.send({ type: 'resign' });
     } else if (appState.mode === 'online_league' && appState.leagueSocket && appState.activeLeagueMatchId) {
@@ -1092,13 +1700,28 @@ function bindEvents() {
     }
   });
 
+  // 방/리그 코드: 대문자 자동 변환 + 숫자/영문만
+  ['input-room-code', 'input-league-code'].forEach((id) => {
+    const input = $(id);
+    input.addEventListener('input', () => {
+      const cleaned = input.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+      if (input.value !== cleaned) input.value = cleaned;
+    });
+  });
+
   // 온라인 방 로비
   $('btn-create-room').addEventListener('click', handleCreateRoom);
   $('btn-join-room').addEventListener('click', handleJoinRoom);
+  $('input-room-code').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') handleJoinRoom();
+  });
 
   // 온라인 리그 로비 및 대시보드
   $('btn-create-league').addEventListener('click', handleCreateLeague);
   $('btn-join-league').addEventListener('click', handleJoinLeague);
+  $('input-league-code').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') handleJoinLeague();
+  });
   $('btn-copy-league-code').addEventListener('click', () => {
     const code = $('league-code-display').textContent;
     if (code && code !== '------') copyToClipboard(code);
@@ -1116,7 +1739,7 @@ function bindEvents() {
 
   // 우승 화면
   $('btn-champion-back-league').addEventListener('click', () => showView('leagueDashboard'));
-  $('btn-champion-home').addEventListener('click', () => showView('menu'));
+  $('btn-champion-home').addEventListener('click', goHome);
 
   // 네트워크 상태 변화 감지
   window.addEventListener('online', () => {
@@ -1127,10 +1750,37 @@ function bindEvents() {
     updateNetworkStatus();
     showToast('오프라인 상태입니다. AI 대전과 오프라인 2인용을 계속 이용할 수 있습니다.', 'info');
   });
+
+  // 화면을 다시 볼 때 상대 무응답 상태 갱신
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      const view = getCurrentGameView();
+      if (view) updateIdleUi(view);
+    }
+  });
+  window.setInterval(() => {
+    const view = getCurrentGameView();
+    if (view) updateIdleUi(view);
+  }, 5000);
 }
 
-// 초기화
-bindEvents();
-updateNetworkStatus();
-registerPWA();
-tryRestoreSession();
+// ---------- 초기화 ----------
+
+async function init() {
+  try {
+    appState.muted = localStorage.getItem(STORAGE_KEYS.muted) === '1';
+  } catch {
+    appState.muted = false;
+  }
+  loadStats();
+  applyMuteUi();
+  renderStats();
+  bindEvents();
+  updateNetworkStatus();
+  registerPWA();
+  await detectOnlineAvailability();
+  updateNetworkStatus();
+  await tryRestoreSession();
+}
+
+init();
